@@ -1,0 +1,57 @@
+diff --git a/livekit-ffi/protocol/room.proto b/livekit-ffi/protocol/room.proto
+index eb7bdee..3fcd726 100644
+--- a/livekit-ffi/protocol/room.proto
++++ b/livekit-ffi/protocol/room.proto
+@@ -326,6 +326,16 @@ message TrackPublishOptions {
+   // Controls how the encoder trades off between resolution and framerate
+   // when bandwidth is constrained. Default is MAINTAIN_RESOLUTION.
+   optional DegradationPreference degradation_preference = 13;
++  // fantom patch (homingos/livekit-python-sdks): the simulcast layers below the track's own, smallest first
++  // (at most two: low, mid). Empty: LiveKit's default presets. Only read when simulcast is on.
++  repeated SimulcastLayer simulcast_layers = 1001;
++}
++
++// fantom patch: one simulcast layer, as livekit::options::VideoPreset.
++message SimulcastLayer {
++  required uint32 width = 1;
++  required uint32 height = 2;
++  required VideoEncoding encoding = 3;
+ }
+ 
+ enum VideoEncoderBackend {
+diff --git a/livekit-ffi/src/room_apis/conversion/room.rs b/livekit-ffi/src/room_apis/conversion/room.rs
+index 31cd82b..0d26d8f 100644
+--- a/livekit-ffi/src/room_apis/conversion/room.rs
++++ b/livekit-ffi/src/room_apis/conversion/room.rs
+@@ -20,7 +20,7 @@ use livekit::{
+     },
+     options::{
+         AudioEncoding, DegradationPreference, FrameMetadataFeatures, TrackPublishOptions,
+-        VideoEncoderBackend, VideoEncoding,
++        VideoEncoderBackend, VideoEncoding, VideoPreset,
+     },
+     prelude::*,
+     webrtc::{
+@@ -356,7 +356,21 @@ impl From<proto::TrackPublishOptions> for TrackPublishOptions {
+             red: opts.red.unwrap_or(default_publish_options.red),
+             simulcast: opts.simulcast.unwrap_or(default_publish_options.simulcast),
+             stream: opts.stream.unwrap_or(default_publish_options.stream),
+-            simulcast_layers: default_publish_options.simulcast_layers,
++            // fantom patch: custom simulcast layers from the caller (smallest first), else the defaults.
++            simulcast_layers: if opts.simulcast_layers.is_empty() {
++                default_publish_options.simulcast_layers
++            } else {
++                Some(
++                    opts.simulcast_layers
++                        .into_iter()
++                        .map(|layer| VideoPreset {
++                            width: layer.width,
++                            height: layer.height,
++                            encoding: layer.encoding.into(),
++                        })
++                        .collect(),
++                )
++            },
+             preconnect_buffer: opts
+                 .preconnect_buffer
+                 .unwrap_or(default_publish_options.preconnect_buffer),

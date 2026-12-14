@@ -1,0 +1,42 @@
+name: CI
+
+# Every pull request into main: fantom/*.patch still applies to the rust-sdks commit the submodule pins, and the
+# patched .proto files still compile. The wheel itself is built only on merge (fantom-wheel.yml): it takes 30-60 min.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: The patches apply
+        run: |
+          for patch in fantom/*.patch; do
+            git -C livekit-rtc/rust-sdks apply --check "$PWD/$patch"
+            git -C livekit-rtc/rust-sdks apply "$PWD/$patch"
+            echo "applies: $patch"
+          done
+
+      - name: The patched protos compile
+        run: |
+          curl -sSfL -o /tmp/protoc.zip \
+            https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip
+          unzip -q /tmp/protoc.zip -d /tmp/protoc
+          out="$(mktemp -d)"
+          /tmp/protoc/bin/protoc -I=livekit-rtc/rust-sdks/livekit-ffi/protocol --python_out="$out" \
+            livekit-rtc/rust-sdks/livekit-ffi/protocol/*.proto
+          grep -q simulcast_layers "$out/room_pb2.py" && echo "room.proto: simulcast_layers"

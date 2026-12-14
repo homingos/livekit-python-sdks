@@ -1,0 +1,125 @@
+name: Release
+
+# main is the release branch (as in homingos/fantom-sdk). Merging a pull request into it cuts a release: fantom's
+# livekit wheel (livekit X.Y.Z with fantom/*.patch, built by fantom/build.sh) is attached to a GitHub Release
+# tagged rtc-vX.Y.Z-fantom.N, on the merge commit. X.Y.Z is livekit-rtc/livekit/rtc/version.py; N is one more than
+# the highest rtc-vX.Y.Z-fantom.* tag (1 for the first). fantom-inference pins the tag (infra/image.py LIVEKIT_REF)
+# and scripts/fetch_sdk.sh downloads the wheel.
+#
+# Only the release owner ships: a PR merged by anyone else releases nothing (the skipped job says so). A run by hand
+# (workflow_dispatch, release owner only) releases main as it is: the first release, or a rebuild.
+#
+# The workflow's own GITHUB_TOKEN pushes the tag and creates the release; no other secret is needed (everything the
+# build downloads is public).
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths:
+      - "fantom/**"
+      - "livekit-rtc/**"
+      - ".github/workflows/fantom-wheel.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the tag, create the release
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RELEASE_OWNER: nikhilkarthik03
+
+jobs:
+  skipped:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        && github.event.pull_request.merged_by.login != 'nikhilkarthik03')
+      || (github.event_name == 'workflow_dispatch' && github.actor != 'nikhilkarthik03')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Not released
+        env:
+          WHO: ${{ github.event.pull_request.merged_by.login || github.actor }}
+        run: |
+          echo "::notice::by $WHO, not $RELEASE_OWNER; no release cut"
+          echo "## No release: by \`$WHO\`, only \`$RELEASE_OWNER\` releases" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        && github.event.pull_request.merged_by.login == 'nikhilkarthik03')
+      || (github.event_name == 'workflow_dispatch' && github.actor == 'nikhilkarthik03')
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit itself (not "main", which may already have moved on).
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0 # every tag: N is counted from them
+          submodules: recursive
+
+      - name: Decide the version
+        id: version
+        run: |
+          base="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' livekit-rtc/livekit/rtc/version.py)"
+          [ -n "$base" ] || { echo "::error::no __version__ in livekit-rtc/livekit/rtc/version.py"; exit 1; }
+          last="$(git tag -l "rtc-v$base-fantom.*" | sed "s/^rtc-v$base-fantom\.//" | sort -n | tail -1)"
+          n=$(( ${last:-0} + 1 ))
+          tag="rtc-v$base-fantom.$n"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag already exists"
+            exit 1
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release $tag (livekit $base+fantom.$n)"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache the FFI build
+        uses: actions/cache@v4
+        with:
+          path: livekit-rtc/rust-sdks/target
+          key: fantom-ffi-${{ hashFiles('livekit-rtc/rust-sdks/Cargo.lock', 'fantom/*.patch') }}
+
+      - name: Build the wheel
+        env:
+          FANTOM_BUILD: ${{ steps.version.outputs.n }}
+        run: bash fantom/build.sh
+
+      - name: Tag and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          BASE: ${{ steps.version.outputs.base }}
+          REPO: ${{ github.repository }}
+        run: |
+          git tag "$TAG"
+          git push origin "$TAG"
+          wheel="$(ls dist/*.whl)"
+          cat > notes.md <<EOF
+          livekit $BASE with fantom's patches (\`fantom/\`): \`TrackPublishOptions.simulcast_layers\` (custom
+          simulcast layers). Linux x86_64 only. Built from $(git rev-parse --short=12 HEAD).
+
+          \`\`\`bash
+          gh release download $TAG -R $REPO -p '*.whl'
+          pip install --no-deps --force-reinstall ./livekit-*.whl
+          \`\`\`
+
+          GitHub may rename the \`+\` in the asset's name; pip needs the wheel's real name
+          (\`$(basename "$wheel")\`): fantom-inference's scripts/fetch_sdk.sh restores it.
+          EOF
+          gh release create "$TAG" "$wheel" --title "$TAG" --notes-file notes.md --verify-tag
+          {
+            echo "## $TAG"
+            echo
+            echo "- **Wheel**: \`$(basename "$wheel")\`"
+            echo "- **Tag**: \`$TAG\` on $(git rev-parse --short=12 HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
